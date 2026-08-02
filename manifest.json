@@ -1,0 +1,10 @@
+{
+  "id": "canvas-card-linker",
+  "name": "Canvas Card Linker",
+  "version": "1.1.0",
+  "minAppVersion": "1.1.0",
+  "description": "Automatically converts Canvas text cards into notes named after their first line, and mirrors labeled arrow connections as wikilinks inside the source note.",
+  "author": "hadimozaffari75-source",
+  "authorUrl": "https://github.com/hadimozaffari75-source",
+  "isDesktopOnly": false
+}

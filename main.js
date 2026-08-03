@@ -2,71 +2,217 @@
 
 /*
  * Canvas Card Linker
- * -------------------
- * ۱) هر کارت متنی (text node) که روی کانواس اضافه می‌شود، خودکار به یک نوت (فایل .md)
- *    تبدیل می‌شود. نام فایل = سطر اول متن کارت.
- * ۲) روی هر پیکان (edge) بین دو کارت، برچسبی که می‌نویسید (مثلاً «نقد این ادعا») در نوت
- *    مبدأ به این صورت درج می‌شود:
- *        نقد این ادعا: [[نوت دوم]]
+ * ------------------
+ * 1) Text cards on a Canvas are converted into real notes, named after the card's first line.
+ * 2) Labeled arrows between cards are mirrored inside the source note as wikilinks:
+ *        Critique of this claim: [[Second note]]
  *
- * پیاده‌سازی به‌جای استفاده از API داخلی و مستندنشده‌ی Canvas، فایل .canvas را که یک JSON
- * استاندارد است می‌خواند/می‌نویسد، بنابراین در برابر آپدیت‌های ابسیدین پایدارتر است.
+ * Rather than relying on Obsidian's undocumented Canvas view API, this plugin reads and writes
+ * the .canvas file itself (plain JSON), which is more stable across Obsidian updates.
  */
 
 const { Plugin, PluginSettingTab, Setting, TFile, normalizePath, Notice, Menu } = require('obsidian');
 
+/* ------------------------------------------------------------------ *
+ * Localization
+ * ------------------------------------------------------------------ */
+
+const LOCALES = {
+  en: {
+    commandName: 'Convert cards and connections in the current canvas',
+    ribbonTooltip: 'Canvas Card Linker',
+    menuProcessNow: 'Process current canvas now',
+    menuSetHotkey: 'Set or change hotkey…',
+    menuHotkeySet: '✓ Hotkey is set — automation follows the toggles below',
+    menuHotkeyMissing: '⚠ No hotkey set — processing is temporarily automatic',
+    menuAutoConvert: 'Auto-convert cards to notes',
+    menuAutoLinks: 'Auto-insert arrow label links',
+    menuOpenSettings: 'Open full plugin settings',
+    menuOn: 'on',
+    menuOff: 'off',
+    noticeOpenCanvasFirst: 'Open a Canvas file first.',
+    noticeProcessed: 'Canvas processed: cards and links updated.',
+    noticeError: 'Canvas processing failed; see the console for details.',
+    noticeHotkeyFallback: 'Go to Settings → Hotkeys and search for "Canvas Card Linker".',
+    noticeSettingsFallback: 'Open Canvas Card Linker settings from Settings → Community plugins.',
+    untitledCard: 'Untitled card',
+    defaultLinksHeading: '## Connections',
+    settingsIntro:
+      'A ribbon icon is also available. Clicking it opens a menu with "Process now", "Set hotkey", and the toggles below. If no hotkey is assigned to the processing command, the plugin temporarily treats both options below as enabled so it keeps working.',
+    setAutoConvertName: 'Auto-convert cards to notes',
+    setAutoConvertDesc:
+      'Off by default. When on, a new card becomes a note shortly after you stop typing in it. Leaving this off and using the hotkey instead means nothing ever changes while you work.',
+    setAutoLinksName: 'Auto-insert arrow label links',
+    setAutoLinksDesc:
+      'Off by default. Typing an arrow label also modifies the canvas file, so enabling this forces the live view to reload and your typing jumps. Prefer the hotkey after you finish labeling.',
+    setFolderName: 'Folder for new notes',
+    setFolderDesc: 'Leave empty to create notes in the same folder as the canvas file.',
+    setFolderPlaceholder: 'e.g. Notes/Canvas',
+    setUnlabeledName: 'Include unlabeled connections',
+    setUnlabeledDesc: 'Insert arrows without a label as a plain [[target note]] link.',
+    setSyncTitleName: 'Keep note name in sync with first line',
+    setSyncTitleDesc:
+      "If you later change a note's first line, the file is renamed to match. Wikilinks across the vault are updated automatically.",
+    setDebounceName: 'Automatic processing delay (ms)',
+    setDebounceDesc:
+      'How long to wait after the last canvas change before processing, when the toggles above are enabled.',
+    setHeadingName: 'Connections section heading',
+    setHeadingDesc: 'Heading placed above the generated link list inside notes. Leave empty for the default.',
+    setPlainLineName: 'Lines without arrowheads',
+    setPlainLineDesc: 'How to treat a connection drawn with no arrowhead on either end.',
+    plainLineBoth: 'Link both notes to each other',
+    plainLineForward: 'Link in drawing direction only',
+    plainLineSkip: 'Ignore them',
+    setDoubleArrowName: 'Double-headed arrows',
+    setDoubleArrowDesc: 'An arrow with a head on both ends creates a link in each note.',
+    setGroupTagName: 'Add canvas group as a tag',
+    setGroupTagDesc:
+      'When a card sits inside a named group on the canvas, add that group name as a tag in the generated section.',
+    sectionBehavior: 'Behavior',
+    sectionConnections: 'Connections',
+    sectionOutput: 'Output',
+  },
+  fa: {
+    commandName: 'تبدیل کارت‌ها و ارتباط‌های کانواس فعلی',
+    ribbonTooltip: 'Canvas Card Linker',
+    menuProcessNow: 'پردازش کانواس فعلی الان',
+    menuSetHotkey: 'تعیین/تغییر شورتکات…',
+    menuHotkeySet: '✓ شورتکات تنظیم است — حالت خودکار فقط طبق سوییچ‌های زیر است',
+    menuHotkeyMissing: '⚠ شورتکاتی تنظیم نشده — پردازش موقتاً کاملاً خودکار است',
+    menuAutoConvert: 'تبدیل خودکار کارت به نوت',
+    menuAutoLinks: 'درج خودکار لینکِ برچسبِ پیکان',
+    menuOpenSettings: 'باز کردنِ تنظیمات کامل پلاگین',
+    menuOn: 'روشن',
+    menuOff: 'خاموش',
+    noticeOpenCanvasFirst: 'ابتدا یک فایل Canvas را باز کنید.',
+    noticeProcessed: 'کانواس پردازش شد: کارت‌ها و لینک‌ها به‌روزرسانی شدند.',
+    noticeError: 'پردازش کانواس با خطا مواجه شد؛ برای جزئیات کنسول را ببینید.',
+    noticeHotkeyFallback: 'به Settings → Hotkeys بروید و «Canvas Card Linker» را جست‌وجو کنید.',
+    noticeSettingsFallback: 'از Settings → Community plugins وارد تنظیمات Canvas Card Linker شوید.',
+    untitledCard: 'کارت بدون عنوان',
+    defaultLinksHeading: '## ارتباط‌ها',
+    settingsIntro:
+      'یک آیکون در نوار کناری هم اضافه شده که با کلیک روی آن، منویی شامل «پردازش الان»، «تعیین شورتکات» و همین سوییچ‌های زیر باز می‌شود. اگر برای دستور پردازش هیچ شورتکاتی تنظیم نشده باشد، پلاگین برای اینکه از کار نیفتد، به‌طور موقت هر دو گزینه‌ی زیر را روشن در نظر می‌گیرد.',
+    setAutoConvertName: 'تبدیل خودکار کارت به نوت',
+    setAutoConvertDesc:
+      'پیش‌فرض خاموش. اگر روشن کنید، کمی بعد از تمام‌شدنِ تایپ در یک کارتِ جدید، خودکار به نوت تبدیل می‌شود. خاموش‌ماندن و استفاده از شورتکات یعنی هیچ‌وقت وسط کار چیزی خودش‌به‌خود تغییر نمی‌کند.',
+    setAutoLinksName: 'درج خودکار لینکِ برچسبِ پیکان‌ها',
+    setAutoLinksDesc:
+      'پیش‌فرض خاموش. چون تایپ‌کردن برچسبِ پیکان هم فایل کانواس را تغییر می‌دهد، روشن‌کردن این گزینه باعث می‌شود ویوی زنده دوباره لود شود و نوشتن‌تان بپرد. بهتر است بعد از تمام‌شدن نوشتنِ برچسب، شورتکات را بزنید.',
+    setFolderName: 'پوشه نوت‌های جدید',
+    setFolderDesc: 'اگر خالی بگذارید، نوت جدید در همان پوشه‌ای ساخته می‌شود که فایل کانواس در آن قرار دارد.',
+    setFolderPlaceholder: 'مثلاً: نوت‌ها/کانواس',
+    setUnlabeledName: 'نمایش ارتباط‌های بدون برچسب',
+    setUnlabeledDesc: 'پیکان‌های بدون متن هم به‌صورت لینک ساده‌ی [[نوت مقصد]] درج شوند.',
+    setSyncTitleName: 'همگام‌سازی نام نوت با سطر اول',
+    setSyncTitleDesc:
+      'اگر بعداً سطر اول یک نوت را تغییر دهید، نام فایل هم به‌روزرسانی می‌شود. لینک‌های ویکی در کل گنجینه خودکار اصلاح می‌شوند.',
+    setDebounceName: 'زمان تأخیر پردازش خودکار (میلی‌ثانیه)',
+    setDebounceDesc:
+      'وقتی سوییچ‌های بالا روشن باشند، پس از آخرین تغییر روی کانواس این‌قدر صبر می‌کند و سپس پردازش می‌کند.',
+    setHeadingName: 'عنوان بخش ارتباط‌ها',
+    setHeadingDesc: 'سرتیتری که بالای فهرست خودکار لینک‌ها در متن نوت درج می‌شود. برای حالت پیش‌فرض خالی بگذارید.',
+    setPlainLineName: 'خطوط بدون سرپیکان',
+    setPlainLineDesc: 'ارتباطی که هیچ سرپیکانی در دو طرفش ندارد چطور تفسیر شود.',
+    plainLineBoth: 'لینک در هر دو نوت',
+    plainLineForward: 'فقط در جهت رسم',
+    plainLineSkip: 'نادیده گرفته شود',
+    setDoubleArrowName: 'پیکان‌های دوسر',
+    setDoubleArrowDesc: 'پیکانی که در هر دو طرفش سرپیکان دارد، در هر دو نوت لینک ایجاد می‌کند.',
+    setGroupTagName: 'افزودن گروهِ کانواس به‌عنوان تگ',
+    setGroupTagDesc:
+      'اگر کارتی داخل یک گروهِ نام‌دار روی کانواس باشد، نام آن گروه به‌صورت تگ در بخش تولیدشده اضافه می‌شود.',
+    sectionBehavior: 'رفتار',
+    sectionConnections: 'ارتباط‌ها',
+    sectionOutput: 'خروجی',
+  },
+};
+
+function detectLocale() {
+  try {
+    const lang = window.localStorage.getItem('language');
+    if (lang && LOCALES[lang]) return lang;
+  } catch (e) {
+    /* localStorage unavailable — fall through to English */
+  }
+  return 'en';
+}
+
+let activeLocale = 'en';
+function t(key) {
+  const table = LOCALES[activeLocale] || LOCALES.en;
+  return table[key] !== undefined ? table[key] : LOCALES.en[key];
+}
+
+/* ------------------------------------------------------------------ *
+ * Settings
+ * ------------------------------------------------------------------ */
+
 const DEFAULT_SETTINGS = {
-  newNotesFolder: '', // خالی = همان پوشه‌ی فایل کانواس
+  newNotesFolder: '',
 
-  // تبدیل خودکار کارتِ متنی به نوت: پیش‌فرض خاموش. همه‌چیز (هم تبدیل کارت‌ها، هم لینکِ برچسبِ
-  // پیکان‌ها) فقط با شورتکات Ctrl+F12 / دستور دستی انجام می‌شود تا هیچ‌وقت وسط کار خودش‌به‌خود
-  // چیزی روی کانواس تغییر نکند.
+  // Both automations are off by default: writing to the canvas file forces the live view to
+  // reload, which resets the graph and interrupts typing. The hotkey runs everything on demand.
   autoConvertCards: false,
-
-  // درج خودکار لینکِ برچسبِ پیکان‌ها داخل نوت: پیش‌فرض خاموش، چون همین‌طور که تایپ می‌کنید هم
-  // فایل کانواس تغییر می‌کند و اگر این روشن باشد، ویوی زنده مجبور می‌شود دوباره لود شود و
-  // نوشتنِ برچسب می‌پرد. توصیه می‌شود به‌جایش از شورتکات Ctrl+F12 استفاده کنید.
   autoProcessLinks: false,
 
   debounceMs: 2000,
   includeUnlabeledEdges: true,
   syncTitleWithFirstLine: true,
-  linksHeading: '## ارتباط‌ها',
-  // نگاشت ماندگار: { [مسیر کانواس]: { [شناسه کارت]: مسیر نوتِ ساخته‌شده } }
-  // این نگاشت جلوی ساخت نوتِ تکراری را می‌گیرد وقتی ویوی زنده‌ی کانواس کارتِ تبدیل‌شده را
-  // دوباره به‌صورت متنی بازمی‌نویسد (رفتار طبیعی ابسیدین که خودِ ویو حافظه‌ی جدا دارد).
+
+  // Empty means "use the localized default heading".
+  linksHeading: '',
+
+  // How to treat a connection with no arrowhead on either end: 'both' | 'forward' | 'skip'
+  plainLineMode: 'forward',
+  // An arrow with heads on both ends produces a link in each note.
+  respectDoubleArrows: true,
+  // Add the enclosing canvas group's name as a tag in the generated section.
+  addGroupTag: false,
+
+  // Persistent map: { [canvasPath]: { [nodeId]: notePath } }
+  // Prevents duplicate notes when the live canvas view rewrites a converted card as text again.
   nodeFileMap: {},
 };
 
+/* ------------------------------------------------------------------ *
+ * Plugin
+ * ------------------------------------------------------------------ */
+
 module.exports = class CanvasCardLinkerPlugin extends Plugin {
   async onload() {
+    activeLocale = detectLocale();
+
     await this.loadSettings();
     this.addSettingTab(new CanvasCardLinkerSettingTab(this.app, this));
 
-    this.debounceTimers = new Map(); // path -> timeoutId
-    this.lastWrittenCanvasContent = new Map(); // path -> آخرین محتوایی که خودمان نوشتیم (برای جلوگیری از حلقه)
-    this.processingPaths = new Set(); // قفل برای جلوگیری از پردازش هم‌زمان یک فایل
+    this.debounceTimers = new Map();
+    this.lastWrittenCanvasContent = new Map();
+    this.processingPaths = new Set();
 
     this.registerEvent(this.app.vault.on('modify', (file) => this.onCanvasFileEvent(file)));
     this.registerEvent(this.app.vault.on('create', (file) => this.onCanvasFileEvent(file)));
+    this.registerEvent(this.app.vault.on('rename', (file, oldPath) => this.onFileRenamed(file, oldPath)));
+    this.registerEvent(this.app.vault.on('delete', (file) => this.onFileDeleted(file)));
 
     this.addCommand({
       id: 'process-current-canvas',
-      name: 'تبدیل کارت‌ها و ارتباط‌های کانواس فعلی',
-      hotkeys: [{ modifiers: ['Mod'], key: 'F12' }], // ویندوز/لینوکس: Ctrl+F12 — مک: Cmd+F12
+      name: t('commandName'),
+      hotkeys: [{ modifiers: ['Mod'], key: 'F12' }], // Ctrl+F12 on Windows/Linux, Cmd+F12 on macOS
       checkCallback: (checking) => {
         const activeFile = this.app.workspace.getActiveFile();
         if (activeFile && activeFile.extension === 'canvas') {
-          if (!checking) this.scheduleProcess(activeFile, 0, true);
+          if (!checking) this.scheduleProcess(activeFile, 0, true, {});
           return true;
         }
         return false;
       },
     });
 
-    this.ribbonIconEl = this.addRibbonIcon('link', 'Canvas Card Linker', (evt) => {
-      this.showRibbonMenu(evt);
-    });
+    this.ribbonIconEl = this.addRibbonIcon('link', t('ribbonTooltip'), (evt) => this.showRibbonMenu(evt));
+
+    // Prune map entries for canvases that no longer exist, once the vault is indexed.
+    this.app.workspace.onLayoutReady(() => this.pruneNodeFileMap());
   }
 
   onunload() {
@@ -74,10 +220,80 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     this.debounceTimers.clear();
   }
 
+  /* ---------------- map maintenance ---------------- */
+
+  async pruneNodeFileMap() {
+    let changed = false;
+    for (const canvasPath of Object.keys(this.settings.nodeFileMap)) {
+      if (!(this.app.vault.getAbstractFileByPath(canvasPath) instanceof TFile)) {
+        delete this.settings.nodeFileMap[canvasPath];
+        changed = true;
+        continue;
+      }
+      const nodeMap = this.settings.nodeFileMap[canvasPath];
+      for (const nodeId of Object.keys(nodeMap)) {
+        if (!(this.app.vault.getAbstractFileByPath(nodeMap[nodeId]) instanceof TFile)) {
+          delete nodeMap[nodeId];
+          changed = true;
+        }
+      }
+    }
+    if (changed) await this.saveSettings();
+  }
+
+  async onFileRenamed(file, oldPath) {
+    let changed = false;
+    const map = this.settings.nodeFileMap;
+
+    // The canvas itself moved.
+    if (map[oldPath]) {
+      map[file.path] = map[oldPath];
+      delete map[oldPath];
+      changed = true;
+    }
+
+    // A note referenced by some canvas moved.
+    for (const canvasPath of Object.keys(map)) {
+      const nodeMap = map[canvasPath];
+      for (const nodeId of Object.keys(nodeMap)) {
+        if (nodeMap[nodeId] === oldPath) {
+          nodeMap[nodeId] = file.path;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) await this.saveSettings();
+  }
+
+  async onFileDeleted(file) {
+    let changed = false;
+    const map = this.settings.nodeFileMap;
+
+    if (map[file.path]) {
+      delete map[file.path];
+      changed = true;
+    }
+
+    for (const canvasPath of Object.keys(map)) {
+      const nodeMap = map[canvasPath];
+      for (const nodeId of Object.keys(nodeMap)) {
+        if (nodeMap[nodeId] === file.path) {
+          delete nodeMap[nodeId];
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) await this.saveSettings();
+  }
+
+  /* ---------------- triggering ---------------- */
+
   onCanvasFileEvent(file) {
     if (!file || file.extension !== 'canvas') return;
-    // اگر هیچ شورتکاتی برای دستورِ پردازش تنظیم نشده باشد (کاربر آن را حذف کرده)، به‌عنوان
-    // شبکه‌ی ایمنی هر دو کار را خودکار انجام می‌دهیم تا کارکرد پلاگین از دست نرود.
+    // Safety net: if the user removed the hotkey, fall back to full automation so the plugin
+    // does not silently become useless.
     const noHotkey = !this.commandHasHotkey('process-current-canvas');
     const autoConvert = this.settings.autoConvertCards || noHotkey;
     const autoLinks = this.settings.autoProcessLinks || noHotkey;
@@ -88,9 +304,8 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     });
   }
 
-  // بررسی می‌کند آیا دستورِ پردازش، شورتکاتی (پیش‌فرض یا سفارشی) دارد یا نه. از API داخلی و
-  // مستندنشده‌ی hotkeyManager استفاده می‌کند؛ در صورت هر خطا یا نبودِ این API، برای ایمنی فرض
-  // می‌کنیم شورتکات وجود دارد (یعنی خودکار روشن نمی‌شود، رفتار قبلی حفظ می‌شود).
+  // Uses the undocumented hotkeyManager API. On any failure we assume a hotkey exists, so the
+  // plugin stays in manual mode rather than surprising the user with automatic edits.
   commandHasHotkey(commandId) {
     try {
       const fullId = `${this.manifest.id}:${commandId}`;
@@ -110,20 +325,33 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     }
   }
 
+  scheduleProcess(file, delay, manual, opts = {}) {
+    const path = file.path;
+    if (this.debounceTimers.has(path)) clearTimeout(this.debounceTimers.get(path));
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(path);
+      this.processCanvas(path, manual, opts);
+    }, delay);
+    this.debounceTimers.set(path, timer);
+  }
+
+  /* ---------------- ribbon menu ---------------- */
+
   showRibbonMenu(evt) {
     const menu = new Menu();
     const hasHotkey = this.commandHasHotkey('process-current-canvas');
+    const state = (on) => (on ? t('menuOn') : t('menuOff'));
 
     menu.addItem((item) =>
       item
-        .setTitle('پردازش کانواس فعلی الان')
+        .setTitle(t('menuProcessNow'))
         .setIcon('play')
         .onClick(() => {
           const activeFile = this.app.workspace.getActiveFile();
           if (activeFile && activeFile.extension === 'canvas') {
             this.scheduleProcess(activeFile, 0, true, {});
           } else {
-            new Notice('ابتدا یک فایل Canvas را باز کنید.');
+            new Notice(t('noticeOpenCanvasFirst'));
           }
         })
     );
@@ -131,27 +359,18 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     menu.addSeparator();
 
     menu.addItem((item) =>
-      item
-        .setTitle('تعیین/تغییر شورتکات...')
-        .setIcon('keyboard')
-        .onClick(() => this.openHotkeySettings())
+      item.setTitle(t('menuSetHotkey')).setIcon('keyboard').onClick(() => this.openHotkeySettings())
     );
 
     menu.addItem((item) =>
-      item
-        .setTitle(
-          hasHotkey
-            ? '✓ شورتکات تنظیم است — حالت خودکار فقط طبق سوییچ‌های زیر است'
-            : '⚠ شورتکاتی تنظیم نشده — پردازش موقتاً کاملاً خودکار است'
-        )
-        .setDisabled(true)
+      item.setTitle(hasHotkey ? t('menuHotkeySet') : t('menuHotkeyMissing')).setDisabled(true)
     );
 
     menu.addSeparator();
 
     menu.addItem((item) =>
       item
-        .setTitle(`تبدیل خودکار کارت به نوت: ${this.settings.autoConvertCards ? 'روشن' : 'خاموش'}`)
+        .setTitle(`${t('menuAutoConvert')}: ${state(this.settings.autoConvertCards)}`)
         .setIcon(this.settings.autoConvertCards ? 'check-square' : 'square')
         .onClick(async () => {
           this.settings.autoConvertCards = !this.settings.autoConvertCards;
@@ -161,7 +380,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     menu.addItem((item) =>
       item
-        .setTitle(`درج خودکار لینکِ برچسبِ پیکان: ${this.settings.autoProcessLinks ? 'روشن' : 'خاموش'}`)
+        .setTitle(`${t('menuAutoLinks')}: ${state(this.settings.autoProcessLinks)}`)
         .setIcon(this.settings.autoProcessLinks ? 'check-square' : 'square')
         .onClick(async () => {
           this.settings.autoProcessLinks = !this.settings.autoProcessLinks;
@@ -172,10 +391,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     menu.addSeparator();
 
     menu.addItem((item) =>
-      item
-        .setTitle('باز کردنِ تنظیمات کامل پلاگین')
-        .setIcon('settings')
-        .onClick(() => this.openPluginSettings())
+      item.setTitle(t('menuOpenSettings')).setIcon('settings').onClick(() => this.openPluginSettings())
     );
 
     menu.showAtMouseEvent(evt);
@@ -194,7 +410,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         }
       }, 50);
     } catch (e) {
-      new Notice('به Settings → Hotkeys بروید و «Canvas Card Linker» را جست‌وجو کنید.');
+      new Notice(t('noticeHotkeyFallback'));
     }
   }
 
@@ -203,33 +419,24 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       this.app.setting.open();
       this.app.setting.openTabById(this.manifest.id);
     } catch (e) {
-      new Notice('از Settings → Community plugins وارد تنظیمات Canvas Card Linker شوید.');
+      new Notice(t('noticeSettingsFallback'));
     }
   }
 
-  scheduleProcess(file, delay, manual, opts = {}) {
-    const path = file.path;
-    if (this.debounceTimers.has(path)) clearTimeout(this.debounceTimers.get(path));
-    const timer = setTimeout(() => {
-      this.debounceTimers.delete(path);
-      this.processCanvas(path, manual, opts);
-    }, delay);
-    this.debounceTimers.set(path, timer);
-  }
+  /* ---------------- processing ---------------- */
 
   async processCanvas(path, manual, opts = {}) {
     if (this.processingPaths.has(path)) {
-      // پردازش قبلی هنوز تمام نشده؛ کمی بعد دوباره تلاش می‌کنیم
       setTimeout(() => this.processCanvas(path, manual, opts), 300);
       return;
     }
     this.processingPaths.add(path);
     try {
       await this.processCanvasInner(path, opts);
-      if (manual) new Notice('کانواس پردازش شد: کارت‌ها و لینک‌ها به‌روزرسانی شدند.');
+      if (manual) new Notice(t('noticeProcessed'));
     } catch (e) {
-      console.error('Canvas Card Linker: خطا در پردازش کانواس', e);
-      if (manual) new Notice('پردازش کانواس با خطا مواجه شد؛ برای جزئیات کنسول را ببینید.');
+      console.error('Canvas Card Linker: processing failed', e);
+      if (manual) new Notice(t('noticeError'));
     } finally {
       this.processingPaths.delete(path);
     }
@@ -240,14 +447,14 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     if (!file || !(file instanceof TFile)) return;
 
     const raw = await this.app.vault.read(file);
-    // اگر این همان چیزی است که خودمان لحظه‌ای پیش نوشتیم، یعنی این رویداد پژواک نوشتن خودمان است
+    // Ignore the echo of our own write.
     if (this.lastWrittenCanvasContent.get(path) === raw) return;
 
     let data;
     try {
       data = JSON.parse(raw);
     } catch (e) {
-      return; // فایل هنوز کامل نوشته نشده یا معتبر نیست
+      return; // partially written or invalid
     }
     if (!data || !Array.isArray(data.nodes)) return;
 
@@ -257,7 +464,6 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     let nodeMapChanged = false;
 
     if (!opts.skipCardConvert) {
-      // مرحله ۱: تبدیل کارت‌های متنی به نوت (یا هم‌گام‌سازی با نوتِ قبلاً ساخته‌شده)
       for (const node of data.nodes) {
         if (node.type === 'text' && typeof node.text === 'string') {
           const result = await this.resolveTextNode(node, file, nodeMap, usedNames);
@@ -266,7 +472,6 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         }
       }
 
-      // پاک‌سازی ورودی‌های نگاشت که دیگر روی کانواس وجود ندارند
       const currentNodeIds = new Set(data.nodes.map((n) => n.id));
       for (const id of Object.keys(nodeMap)) {
         if (!currentNodeIds.has(id)) {
@@ -275,7 +480,6 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         }
       }
 
-      // مرحله ۲: اگر سطر اول یک نوت تغییر کرده، نام فایل را هم‌گام کن
       if (this.settings.syncTitleWithFirstLine) {
         for (const node of data.nodes) {
           if (node.type === 'file' && node.file) {
@@ -295,32 +499,40 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     }
 
     if (!opts.skipEdgeLinks) {
-      // مرحله ۳: نگاشت شناسه‌ی نود -> مسیر فایل
       const idToFile = new Map();
       for (const node of data.nodes) {
         if (node.type === 'file' && node.file) idToFile.set(node.id, node.file);
       }
 
-      // مرحله ۴: گروه‌بندی پیکان‌ها بر اساس نوت مبدأ
+      const groupsByPath = this.settings.addGroupTag
+        ? this.mapNodesToGroups(data.nodes, idToFile)
+        : new Map();
+
+      // Group connections by source note, honoring arrowhead direction.
       const bySource = new Map();
       for (const edge of data.edges || []) {
-        const sourcePath = idToFile.get(edge.fromNode);
-        const targetPath = idToFile.get(edge.toNode);
-        if (!sourcePath || !targetPath) continue;
         const label = (edge.label || '').trim();
         if (!label && !this.settings.includeUnlabeledEdges) continue;
-        if (!bySource.has(sourcePath)) bySource.set(sourcePath, []);
-        bySource.get(sourcePath).push({ label, targetPath });
+
+        for (const [fromId, toId] of this.edgeDirections(edge)) {
+          const sourcePath = idToFile.get(fromId);
+          const targetPath = idToFile.get(toId);
+          if (!sourcePath || !targetPath) continue;
+          if (!bySource.has(sourcePath)) bySource.set(sourcePath, []);
+          bySource.get(sourcePath).push({ label, targetPath });
+        }
       }
 
-      // مرحله ۵: به‌روزرسانی بلوک لینک‌ها در متن هر نوت مبدأ (و پاک‌سازی نوت‌هایی که دیگر ارتباطی ندارند)
       const allNotePaths = new Set(idToFile.values());
       for (const notePath of allNotePaths) {
-        await this.updateNoteLinksBlock(notePath, bySource.get(notePath) || []);
+        await this.updateNoteLinksBlock(
+          notePath,
+          bySource.get(notePath) || [],
+          groupsByPath.get(notePath) || []
+        );
       }
     }
 
-    // مرحله ۶: اگر ساختار خود کانواس تغییر کرد (تبدیل/تغییرنام)، فایل .canvas را بازنویسی کن
     if (changed) {
       const newRaw = JSON.stringify(data, null, 2);
       this.lastWrittenCanvasContent.set(path, newRaw);
@@ -328,14 +540,81 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     }
   }
 
+  /*
+   * Canvas edges carry `fromEnd` and `toEnd`, each either "none" or "arrow".
+   * Obsidian's defaults are fromEnd = "none" and toEnd = "arrow", so an ordinary arrow points
+   * from the source card to the target card. Returns the [from, to] pairs a given edge implies.
+   */
+  edgeDirections(edge) {
+    const toArrow = edge.toEnd === undefined ? true : edge.toEnd === 'arrow';
+    const fromArrow = edge.fromEnd === undefined ? false : edge.fromEnd === 'arrow';
+
+    if (toArrow && fromArrow) {
+      const pairs = [[edge.fromNode, edge.toNode]];
+      if (this.settings.respectDoubleArrows) pairs.push([edge.toNode, edge.fromNode]);
+      return pairs;
+    }
+    if (toArrow) return [[edge.fromNode, edge.toNode]];
+    if (fromArrow) return [[edge.toNode, edge.fromNode]];
+
+    // No arrowheads at all — a plain line.
+    switch (this.settings.plainLineMode) {
+      case 'both':
+        return [
+          [edge.fromNode, edge.toNode],
+          [edge.toNode, edge.fromNode],
+        ];
+      case 'skip':
+        return [];
+      default:
+        return [[edge.fromNode, edge.toNode]];
+    }
+  }
+
+  /*
+   * Canvas group membership is geometric: a card belongs to a group when it sits fully inside
+   * the group's rectangle. Nested groups mean a card can belong to several.
+   */
+  mapNodesToGroups(nodes, idToFile) {
+    const groups = nodes.filter(
+      (n) => n.type === 'group' && typeof n.label === 'string' && n.label.trim()
+    );
+    const result = new Map();
+    if (!groups.length) return result;
+
+    for (const node of nodes) {
+      const notePath = idToFile.get(node.id);
+      if (!notePath) continue;
+      const labels = [];
+      for (const group of groups) {
+        if (group.id === node.id) continue;
+        if (this.isInside(node, group)) labels.push(group.label.trim());
+      }
+      if (labels.length) result.set(notePath, labels);
+    }
+    return result;
+  }
+
+  isInside(node, group) {
+    const nx = Number(node.x);
+    const ny = Number(node.y);
+    const nw = Number(node.width) || 0;
+    const nh = Number(node.height) || 0;
+    const gx = Number(group.x);
+    const gy = Number(group.y);
+    const gw = Number(group.width) || 0;
+    const gh = Number(group.height) || 0;
+    if ([nx, ny, gx, gy].some((v) => Number.isNaN(v))) return false;
+    return nx >= gx && ny >= gy && nx + nw <= gx + gw && ny + nh <= gy + gh;
+  }
+
   getNodeMapForCanvas(canvasPath) {
     if (!this.settings.nodeFileMap[canvasPath]) this.settings.nodeFileMap[canvasPath] = {};
     return this.settings.nodeFileMap[canvasPath];
   }
 
-  // این تابع یا نوتِ تازه می‌سازد، یا اگر این کارت قبلاً تبدیل شده (طبق نگاشت ماندگار) فقط
-  // محتوای همان نوتِ قبلی را با متن تازه‌ی کارت هم‌گام می‌کند. این کار جلوی ساخت نوتِ تکراری
-  // را می‌گیرد وقتی ویوی زنده‌ی کانواس کارت را دوباره به‌صورت متنی بازمی‌نویسد.
+  // Creates a note for a card, or — if this card was converted before — syncs the existing note
+  // instead. This is what prevents duplicate notes when the live canvas view rewrites the card.
   async resolveTextNode(node, canvasFile, nodeMap, usedNames) {
     const text = node.text;
     const existingPath = nodeMap[node.id];
@@ -347,13 +626,13 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         try {
           currentContent = await this.app.vault.read(existingFile);
         } catch (e) {
-          // نادیده گرفته می‌شود، پایین‌تر بازنویسی می‌کنیم
+          /* fall through and rewrite */
         }
         if (currentContent !== text) {
           try {
             await this.app.vault.modify(existingFile, text);
           } catch (e) {
-            console.error('Canvas Card Linker: به‌روزرسانی نوت ناموفق بود', e);
+            console.error('Canvas Card Linker: could not update note', e);
           }
         }
         node.type = 'file';
@@ -361,11 +640,10 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         delete node.text;
         return { changed: true, mapChanged: false };
       }
-      // نوتِ قبلی دیگر روی دیسک وجود ندارد (مثلاً کاربر حذفش کرده)؛ از نو می‌سازیم
+      // The note was deleted outside the plugin; create a fresh one below.
     }
 
-    const firstLine = (text.split('\n')[0] || '').trim();
-    const title = this.sanitizeFileName(firstLine) || `کارت بدون عنوان ${String(node.id).slice(0, 6)}`;
+    const title = this.titleFromContent(text) || `${t('untitledCard')} ${String(node.id).slice(0, 6)}`;
     const folder = this.getTargetFolder(canvasFile);
     const filePath = this.buildUniquePath(folder, title, usedNames);
 
@@ -373,7 +651,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       const createdFile = await this.app.vault.create(filePath, text);
       usedNames.add(createdFile.path.toLowerCase());
     } catch (e) {
-      console.error('Canvas Card Linker: ساخت نوت ناموفق بود', e);
+      console.error('Canvas Card Linker: could not create note', e);
       return { changed: false, mapChanged: false };
     }
 
@@ -395,8 +673,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       return false;
     }
 
-    const firstLine = (content.split('\n')[0] || '').trim();
-    const desiredTitle = this.sanitizeFileName(firstLine);
+    const desiredTitle = this.titleFromContent(content);
     if (!desiredTitle) return false;
 
     const folder = tfile.parent ? tfile.parent.path : '';
@@ -404,13 +681,13 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     tempUsed.delete(tfile.path.toLowerCase());
     const newPath = this.buildUniquePath(folder, desiredTitle, tempUsed);
 
-    if (newPath === tfile.path) return false; // نامی که الان دارد همین‌طوری هم درست است
+    if (newPath === tfile.path) return false;
 
     try {
-      // renameFile به‌طور خودکار همه‌ی لینک‌های ویکی به این نوت را در کل گنجینه هم اصلاح می‌کند
+      // renameFile also rewrites every wikilink pointing at this note across the vault.
       await this.app.fileManager.renameFile(tfile, newPath);
     } catch (e) {
-      console.error('Canvas Card Linker: تغییر نام نوت ناموفق بود', e);
+      console.error('Canvas Card Linker: rename failed', e);
       return false;
     }
 
@@ -437,17 +714,94 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     return candidate;
   }
 
+  /*
+   * Derives a note title from card/note content. Skips YAML frontmatter and blank lines, then
+   * strips Markdown syntax from the first real line so that "# My claim" becomes "My claim"
+   * rather than a file literally named "# My claim".
+   */
+  titleFromContent(content) {
+    if (!content) return '';
+    const lines = content.split('\n');
+    let i = 0;
+
+    // Skip a YAML frontmatter block.
+    if (lines[0] !== undefined && lines[0].trim() === '---') {
+      let closing = -1;
+      for (let j = 1; j < lines.length; j++) {
+        if (lines[j].trim() === '---') {
+          closing = j;
+          break;
+        }
+      }
+      if (closing !== -1) i = closing + 1;
+    }
+
+    for (; i < lines.length; i++) {
+      const stripped = this.stripMarkdown(lines[i]);
+      const clean = this.sanitizeFileName(stripped);
+      if (clean) return clean;
+    }
+    return '';
+  }
+
+  stripMarkdown(line) {
+    let s = (line || '').trim();
+    if (!s) return '';
+
+    // A line that is only a horizontal rule carries no title.
+    if (/^([-*_]\s*){3,}$/.test(s)) return '';
+
+    // Leading block syntax: blockquotes, headings, list bullets, numbered lists, task checkboxes.
+    s = s.replace(/^>+\s*/, '');
+    s = s.replace(/^#{1,6}\s+/, '');
+    s = s.replace(/^[-*+]\s+/, '');
+    s = s.replace(/^\d+[.)]\s+/, '');
+    s = s.replace(/^\[[ xX-]\]\s*/, '');
+
+    // Inline links: [[note|alias]] -> alias, [[note]] -> note, [text](url) -> text.
+    s = s.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2');
+    s = s.replace(/\[\[([^\]]+)\]\]/g, '$1');
+    s = s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1');
+
+    // Inline emphasis and marks.
+    s = s.replace(/`{1,3}([^`]*)`{1,3}/g, '$1');
+    s = s.replace(/(\*\*\*|___)(.+?)\1/g, '$2');
+    s = s.replace(/(\*\*|__)(.+?)\1/g, '$2');
+    s = s.replace(/(\*|_)(.+?)\1/g, '$2');
+    s = s.replace(/~~(.+?)~~/g, '$1');
+    s = s.replace(/==(.+?)==/g, '$1');
+
+    return s.trim();
+  }
+
   sanitizeFileName(name) {
     if (!name) return '';
     let clean = name
-      .replace(/[\\/:*?"<>|#]/g, '')
-      .replace(/\[\[|\]\]/g, '')
+      .replace(/[\\/:*?"<>|#^[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+/, '')
       .trim();
     if (clean.length > 100) clean = clean.slice(0, 100).trim();
     return clean;
   }
 
-  async updateNoteLinksBlock(notePath, edgesForNote) {
+  linksHeadingText() {
+    const custom = (this.settings.linksHeading || '').trim();
+    return custom || t('defaultLinksHeading');
+  }
+
+  tagFromGroupName(label) {
+    const clean = String(label)
+      .trim()
+      .replace(/^#+/, '')
+      .replace(/[\s\\/:*?"<>|[\]]+/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+    return clean ? `#${clean}` : '';
+  }
+
+  async updateNoteLinksBlock(notePath, edgesForNote, groupLabels) {
     const tfile = this.app.vault.getAbstractFileByPath(notePath);
     if (!tfile || !(tfile instanceof TFile) || tfile.extension !== 'md') return;
 
@@ -460,24 +814,37 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     const startMarker = '<!-- canvas-card-linker:start -->';
     const endMarker = '<!-- canvas-card-linker:end -->';
-    const blockRegex = new RegExp(`\\n?${this.escapeRegex(startMarker)}[\\s\\S]*?${this.escapeRegex(endMarker)}\\n?`);
+    const blockRegex = new RegExp(
+      `\\n?${this.escapeRegex(startMarker)}[\\s\\S]*?${this.escapeRegex(endMarker)}\\n?`
+    );
 
-    const lines = edgesForNote
-      .map(({ label, targetPath }) => {
-        const targetFile = this.app.vault.getAbstractFileByPath(targetPath);
-        if (!targetFile) return null;
-        // fileToLinktext کوتاه‌ترین/درست‌ترین شکل لینک را طبق تنظیمات خود کاربر برمی‌گرداند
-        const linktext = this.app.metadataCache.fileToLinktext(targetFile, tfile.path, false);
-        return label ? `${label}: [[${linktext}]]` : `[[${linktext}]]`;
-      })
-      .filter(Boolean);
+    const seen = new Set();
+    const lines = [];
+
+    for (const { label, targetPath } of edgesForNote) {
+      const targetFile = this.app.vault.getAbstractFileByPath(targetPath);
+      if (!targetFile) continue;
+      // fileToLinktext returns the shortest correct form for the user's link settings.
+      const linktext = this.app.metadataCache.fileToLinktext(targetFile, tfile.path, false);
+      const line = label ? `${label}: [[${linktext}]]` : `[[${linktext}]]`;
+      if (seen.has(line)) continue;
+      seen.add(line);
+      lines.push(line);
+    }
+
+    const uniqueTags = [
+      ...new Set((groupLabels || []).map((g) => this.tagFromGroupName(g)).filter(Boolean)),
+    ];
 
     let newContent;
-    if (lines.length === 0) {
-      if (!blockRegex.test(content)) return; // چیزی برای حذف نیست
+    if (!lines.length && !uniqueTags.length) {
+      if (!blockRegex.test(content)) return;
       newContent = content.replace(blockRegex, '\n');
     } else {
-      const block = `${startMarker}\n${this.settings.linksHeading}\n${lines.join('\n')}\n${endMarker}`;
+      const body = [];
+      if (uniqueTags.length) body.push(uniqueTags.join(' '));
+      if (lines.length) body.push(...lines);
+      const block = `${startMarker}\n${this.linksHeadingText()}\n${body.join('\n')}\n${endMarker}`;
       newContent = blockRegex.test(content)
         ? content.replace(blockRegex, `\n${block}\n`)
         : `${content}${content.endsWith('\n') ? '' : '\n'}\n${block}\n`;
@@ -502,6 +869,10 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
   }
 };
 
+/* ------------------------------------------------------------------ *
+ * Settings tab
+ * ------------------------------------------------------------------ */
+
 class CanvasCardLinkerSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -511,17 +882,14 @@ class CanvasCardLinkerSettingTab extends PluginSettingTab {
   display() {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl('h2', { text: 'تنظیمات Canvas Card Linker' });
 
-    containerEl.createEl('p', {
-      text:
-        'یک آیکون هم در نوار کناری (ribbon) اضافه شده که با کلیک روی آن، منویی شامل «پردازش الان»، «تعیین شورتکات» و همین سوییچ‌های زیر باز می‌شود. اگر برای دستور پردازش هیچ شورتکاتی تنظیم نشده باشد (مثلاً حذفش کرده باشید)، پلاگین برای اینکه از کار نیفتد، به‌طور موقت هر دو گزینه‌ی زیر را خودکار در نظر می‌گیرد، حتی اگر این‌جا خاموش باشند.',
-      cls: 'setting-item-description',
-    });
+    containerEl.createEl('p', { text: t('settingsIntro'), cls: 'setting-item-description' });
+
+    new Setting(containerEl).setName(t('sectionBehavior')).setHeading();
 
     new Setting(containerEl)
-      .setName('تبدیل خودکار کارت به نوت')
-      .setDesc('پیش‌فرض خاموش. اگر روشن کنید، کمی بعد از تمام‌شدنِ تایپ در یک کارتِ جدید، خودکار به نوت تبدیل می‌شود. توصیه می‌شود خاموش بماند و به‌جایش از شورتکات Ctrl+F12 (مک: Cmd+F12) استفاده کنید تا هیچ‌وقت وسط کار چیزی خودش‌به‌خود تغییر نکند.')
+      .setName(t('setAutoConvertName'))
+      .setDesc(t('setAutoConvertDesc'))
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoConvertCards).onChange(async (value) => {
           this.plugin.settings.autoConvertCards = value;
@@ -530,8 +898,8 @@ class CanvasCardLinkerSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('درج خودکار لینکِ برچسبِ پیکان‌ها')
-      .setDesc('پیش‌فرض خاموش. چون همین‌طور که برچسبِ یک پیکان را تایپ می‌کنید هم فایل کانواس تغییر می‌کند، روشن‌کردن این گزینه باعث می‌شود ویوی زنده مجبور شود دوباره لود شود و نوشتن‌تان بپرد. توصیه می‌شود خاموش بماند و به‌جایش بعد از تمام‌شدن نوشتنِ برچسب، شورتکات Ctrl+F12 (مک: Cmd+F12) را بزنید.')
+      .setName(t('setAutoLinksName'))
+      .setDesc(t('setAutoLinksDesc'))
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.autoProcessLinks).onChange(async (value) => {
           this.plugin.settings.autoProcessLinks = value;
@@ -540,41 +908,8 @@ class CanvasCardLinkerSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('پوشه نوت‌های جدید')
-      .setDesc('اگر خالی بگذارید، نوت جدید در همان پوشه‌ای ساخته می‌شود که فایل کانواس در آن قرار دارد.')
-      .addText((text) =>
-        text
-          .setPlaceholder('مثلاً: نوت‌ها/کانواس')
-          .setValue(this.plugin.settings.newNotesFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.newNotesFolder = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
-    new Setting(containerEl)
-      .setName('نمایش ارتباط‌های بدون برچسب')
-      .setDesc('اگر روی یک پیکان چیزی ننوشته باشید، باز هم آن ارتباط به‌صورت [[نوت مقصد]] در نوت مبدأ درج شود.')
-      .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.includeUnlabeledEdges).onChange(async (value) => {
-          this.plugin.settings.includeUnlabeledEdges = value;
-          await this.plugin.saveSettings();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName('همگام‌سازی نام نوت با سطر اول')
-      .setDesc('اگر بعداً سطر اول یک نوت را تغییر دهید، نام فایل هم خودکار به‌روزرسانی می‌شود (لینک‌های مرتبط در کل گنجینه هم خودکار اصلاح می‌شوند).')
-      .addToggle((toggle) =>
-        toggle.setValue(this.plugin.settings.syncTitleWithFirstLine).onChange(async (value) => {
-          this.plugin.settings.syncTitleWithFirstLine = value;
-          await this.plugin.saveSettings();
-        })
-      );
-
-    new Setting(containerEl)
-      .setName('زمان تأخیر پردازش خودکار (میلی‌ثانیه)')
-      .setDesc('پس از آخرین تغییر روی کانواس، این‌قدر صبر می‌کند تا مطمئن شود ویرایش تمام شده، سپس (طبق دو سوییچ بالا) پردازش می‌کند.')
+      .setName(t('setDebounceName'))
+      .setDesc(t('setDebounceDesc'))
       .addText((text) =>
         text.setValue(String(this.plugin.settings.debounceMs)).onChange(async (value) => {
           const num = parseInt(value, 10);
@@ -585,14 +920,89 @@ class CanvasCardLinkerSettingTab extends PluginSettingTab {
         })
       );
 
+    new Setting(containerEl).setName(t('sectionConnections')).setHeading();
+
     new Setting(containerEl)
-      .setName('عنوان بخش ارتباط‌ها')
-      .setDesc('سرتیتری که بالای فهرست خودکار لینک‌ها در متن نوت درج می‌شود.')
-      .addText((text) =>
-        text.setValue(this.plugin.settings.linksHeading).onChange(async (value) => {
-          this.plugin.settings.linksHeading = value || '## ارتباط‌ها';
+      .setName(t('setUnlabeledName'))
+      .setDesc(t('setUnlabeledDesc'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.includeUnlabeledEdges).onChange(async (value) => {
+          this.plugin.settings.includeUnlabeledEdges = value;
           await this.plugin.saveSettings();
         })
+      );
+
+    new Setting(containerEl)
+      .setName(t('setPlainLineName'))
+      .setDesc(t('setPlainLineDesc'))
+      .addDropdown((drop) =>
+        drop
+          .addOption('forward', t('plainLineForward'))
+          .addOption('both', t('plainLineBoth'))
+          .addOption('skip', t('plainLineSkip'))
+          .setValue(this.plugin.settings.plainLineMode)
+          .onChange(async (value) => {
+            this.plugin.settings.plainLineMode = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t('setDoubleArrowName'))
+      .setDesc(t('setDoubleArrowDesc'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.respectDoubleArrows).onChange(async (value) => {
+          this.plugin.settings.respectDoubleArrows = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(t('setGroupTagName'))
+      .setDesc(t('setGroupTagDesc'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.addGroupTag).onChange(async (value) => {
+          this.plugin.settings.addGroupTag = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl).setName(t('sectionOutput')).setHeading();
+
+    new Setting(containerEl)
+      .setName(t('setFolderName'))
+      .setDesc(t('setFolderDesc'))
+      .addText((text) =>
+        text
+          .setPlaceholder(t('setFolderPlaceholder'))
+          .setValue(this.plugin.settings.newNotesFolder)
+          .onChange(async (value) => {
+            this.plugin.settings.newNotesFolder = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(t('setSyncTitleName'))
+      .setDesc(t('setSyncTitleDesc'))
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncTitleWithFirstLine).onChange(async (value) => {
+          this.plugin.settings.syncTitleWithFirstLine = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName(t('setHeadingName'))
+      .setDesc(t('setHeadingDesc'))
+      .addText((text) =>
+        text
+          .setPlaceholder(t('defaultLinksHeading'))
+          .setValue(this.plugin.settings.linksHeading)
+          .onChange(async (value) => {
+            this.plugin.settings.linksHeading = value;
+            await this.plugin.saveSettings();
+          })
       );
   }
 }

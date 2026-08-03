@@ -173,6 +173,12 @@ const DEFAULT_SETTINGS = {
   // Persistent map: { [canvasPath]: { [nodeId]: notePath } }
   // Prevents duplicate notes when the live canvas view rewrites a converted card as text again.
   nodeFileMap: {},
+
+  // Persistent map: { [canvasPath]: { [nodeId]: lastKnownTitle } }
+  // The content-derived title we last synced a note's file name to. Lets us tell "the first
+  // line changed" (resync the file name) apart from "the user renamed the file by hand"
+  // (leave it alone) instead of blindly re-forcing the file name on every pass.
+  titleSyncMap: {},
 };
 
 /* ------------------------------------------------------------------ *
@@ -227,6 +233,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     for (const canvasPath of Object.keys(this.settings.nodeFileMap)) {
       if (!(this.app.vault.getAbstractFileByPath(canvasPath) instanceof TFile)) {
         delete this.settings.nodeFileMap[canvasPath];
+        delete this.settings.titleSyncMap[canvasPath];
         changed = true;
         continue;
       }
@@ -236,6 +243,12 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
           delete nodeMap[nodeId];
           changed = true;
         }
+      }
+    }
+    for (const canvasPath of Object.keys(this.settings.titleSyncMap)) {
+      if (!(this.app.vault.getAbstractFileByPath(canvasPath) instanceof TFile)) {
+        delete this.settings.titleSyncMap[canvasPath];
+        changed = true;
       }
     }
     if (changed) await this.saveSettings();
@@ -465,7 +478,9 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     if (!opts.skipCardConvert) {
       for (const node of data.nodes) {
-        if (node.type === 'text' && typeof node.text === 'string') {
+        // A card whose first line starts with "." stays a card — it is never turned into a
+        // note. See isPinnedText().
+        if (node.type === 'text' && typeof node.text === 'string' && !this.isPinnedText(node.text)) {
           const result = await this.resolveTextNode(node, file, nodeMap, usedNames);
           if (result.changed) changed = true;
           if (result.mapChanged) nodeMapChanged = true;
@@ -481,9 +496,10 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       }
 
       if (this.settings.syncTitleWithFirstLine) {
+        const titleMap = this.getNodeTitleMapForCanvas(path);
         for (const node of data.nodes) {
           if (node.type === 'file' && node.file) {
-            const renamed = await this.maybeRenameToMatchFirstLine(node, usedNames);
+            const renamed = await this.maybeRenameToMatchFirstLine(node, usedNames, titleMap);
             if (renamed) {
               changed = true;
               if (nodeMap[node.id]) {
@@ -493,6 +509,12 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
             }
           }
         }
+        for (const id of Object.keys(titleMap)) {
+          if (!currentNodeIds.has(id)) {
+            delete titleMap[id];
+            nodeMapChanged = true;
+          }
+        }
       }
 
       if (nodeMapChanged) await this.saveSettings();
@@ -500,15 +522,22 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     if (!opts.skipEdgeLinks) {
       const idToFile = new Map();
+      const idToPinnedText = new Map();
       for (const node of data.nodes) {
-        if (node.type === 'file' && node.file) idToFile.set(node.id, node.file);
+        if (node.type === 'file' && node.file) {
+          idToFile.set(node.id, node.file);
+        } else if (node.type === 'text' && typeof node.text === 'string' && this.isPinnedText(node.text)) {
+          idToPinnedText.set(node.id, node.text);
+        }
       }
 
       const groupsByPath = this.settings.addGroupTag
         ? this.mapNodesToGroups(data.nodes, idToFile)
         : new Map();
 
-      // Group connections by source note, honoring arrowhead direction.
+      // Group connections by source note, honoring arrowhead direction. The source must
+      // already be a real note; a pinned card as a target is recorded as quoted text instead
+      // of a wikilink, since it has no note to link to.
       const bySource = new Map();
       for (const edge of data.edges || []) {
         const label = (edge.label || '').trim();
@@ -516,10 +545,20 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
         for (const [fromId, toId] of this.edgeDirections(edge)) {
           const sourcePath = idToFile.get(fromId);
-          const targetPath = idToFile.get(toId);
-          if (!sourcePath || !targetPath) continue;
-          if (!bySource.has(sourcePath)) bySource.set(sourcePath, []);
-          bySource.get(sourcePath).push({ label, targetPath });
+          if (!sourcePath) continue;
+
+          if (idToFile.has(toId)) {
+            if (!bySource.has(sourcePath)) bySource.set(sourcePath, []);
+            bySource.get(sourcePath).push({ label, targetPath: idToFile.get(toId) });
+            continue;
+          }
+
+          const pinnedText = idToPinnedText.get(toId);
+          if (pinnedText !== undefined) {
+            const snippet = this.snippetFromContent(this.stripPinMarker(pinnedText)) || t('untitledCard');
+            if (!bySource.has(sourcePath)) bySource.set(sourcePath, []);
+            bySource.get(sourcePath).push({ label, pinnedSnippet: snippet });
+          }
         }
       }
 
@@ -613,6 +652,32 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     return this.settings.nodeFileMap[canvasPath];
   }
 
+  getNodeTitleMapForCanvas(canvasPath) {
+    if (!this.settings.titleSyncMap[canvasPath]) this.settings.titleSyncMap[canvasPath] = {};
+    return this.settings.titleSyncMap[canvasPath];
+  }
+
+  /*
+   * A card whose first line starts with "." is a "pinned" card: it is left as a card on the
+   * canvas instead of being converted into a note. An arrow pointing at it from a note still
+   * records the connection, but as quoted text (there is no note to link to) rather than a
+   * wikilink. As soon as the leading "." is removed, the card converts to a note normally on
+   * the next pass, and any connections pointing at it switch back to real wikilinks.
+   */
+  isPinnedText(text) {
+    if (typeof text !== 'string') return false;
+    const firstLine = text.split('\n', 1)[0] || '';
+    return firstLine.trim().startsWith('.');
+  }
+
+  // Removes the leading "." marker (and one following space, if present) from a pinned card's
+  // first line, so it doesn't show up in the quoted snippet recorded on the source note.
+  stripPinMarker(text) {
+    const lines = (text || '').split('\n');
+    lines[0] = (lines[0] || '').replace(/^\s*\.\s?/, '');
+    return lines.join('\n');
+  }
+
   // Creates a note for a card, or — if this card was converted before — syncs the existing note
   // instead. This is what prevents duplicate notes when the live canvas view rewrites the card.
   async resolveTextNode(node, canvasFile, nodeMap, usedNames) {
@@ -662,7 +727,14 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     return { changed: true, mapChanged: true };
   }
 
-  async maybeRenameToMatchFirstLine(node, usedNames) {
+  /*
+   * Renames the note to match its first line, but only when the first line actually changed
+   * since the last time we looked (tracked in titleMap, keyed by the stable canvas node id).
+   * Without that check, re-processing the canvas on every hotkey press would force the file
+   * name back to match the content on every pass — silently undoing a manual rename the user
+   * did in Obsidian's file explorer, since the content's first line never changed.
+   */
+  async maybeRenameToMatchFirstLine(node, usedNames, titleMap) {
     const tfile = this.app.vault.getAbstractFileByPath(node.file);
     if (!tfile || !(tfile instanceof TFile) || tfile.extension !== 'md') return false;
 
@@ -676,12 +748,28 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     const desiredTitle = this.titleFromContent(content);
     if (!desiredTitle) return false;
 
+    const lastKnownTitle = titleMap[node.id];
+
+    // First time we see this node: record the baseline without renaming. The current file name
+    // may already be a deliberate manual choice (or a fresh creation that already matches).
+    if (lastKnownTitle === undefined) {
+      titleMap[node.id] = desiredTitle;
+      return false;
+    }
+
+    // The first line hasn't changed since last time — leave the file name as it is, even if it
+    // no longer matches. A mismatch here means the user renamed the file on purpose.
+    if (lastKnownTitle === desiredTitle) return false;
+
     const folder = tfile.parent ? tfile.parent.path : '';
     const tempUsed = new Set(usedNames);
     tempUsed.delete(tfile.path.toLowerCase());
     const newPath = this.buildUniquePath(folder, desiredTitle, tempUsed);
 
-    if (newPath === tfile.path) return false;
+    if (newPath === tfile.path) {
+      titleMap[node.id] = desiredTitle;
+      return false;
+    }
 
     try {
       // renameFile also rewrites every wikilink pointing at this note across the vault.
@@ -691,6 +779,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       return false;
     }
 
+    titleMap[node.id] = desiredTitle;
     usedNames.delete(tfile.path.toLowerCase());
     usedNames.add(newPath.toLowerCase());
     node.file = newPath;
@@ -715,11 +804,12 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
   }
 
   /*
-   * Derives a note title from card/note content. Skips YAML frontmatter and blank lines, then
-   * strips Markdown syntax from the first real line so that "# My claim" becomes "My claim"
-   * rather than a file literally named "# My claim".
+   * Finds the first real line of card/note content: skips a YAML frontmatter block and blank
+   * lines, strips Markdown syntax from each candidate line, and returns the first one that
+   * survives running through `clean` (e.g. "# My claim" becomes "My claim" before `clean` sees
+   * it, rather than a file literally named "# My claim").
    */
-  titleFromContent(content) {
+  firstContentLine(content, clean) {
     if (!content) return '';
     const lines = content.split('\n');
     let i = 0;
@@ -738,10 +828,21 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     for (; i < lines.length; i++) {
       const stripped = this.stripMarkdown(lines[i]);
-      const clean = this.sanitizeFileName(stripped);
-      if (clean) return clean;
+      const result = clean(stripped);
+      if (result) return result;
     }
     return '';
+  }
+
+  // Derives a note title: file-system-safe (used for the actual .md file name).
+  titleFromContent(content) {
+    return this.firstContentLine(content, (line) => this.sanitizeFileName(line));
+  }
+
+  // Derives a short display snippet: Markdown-stripped but not filename-sanitized, for showing
+  // a pinned card's text inline in another note (e.g. inside «guillemets»).
+  snippetFromContent(content) {
+    return this.firstContentLine(content, (line) => line);
   }
 
   stripMarkdown(line) {
@@ -821,12 +922,21 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     const seen = new Set();
     const lines = [];
 
-    for (const { label, targetPath } of edgesForNote) {
-      const targetFile = this.app.vault.getAbstractFileByPath(targetPath);
-      if (!targetFile) continue;
-      // fileToLinktext returns the shortest correct form for the user's link settings.
-      const linktext = this.app.metadataCache.fileToLinktext(targetFile, tfile.path, false);
-      const line = label ? `${label}: [[${linktext}]]` : `[[${linktext}]]`;
+    for (const { label, targetPath, pinnedSnippet } of edgesForNote) {
+      let line;
+      if (targetPath) {
+        const targetFile = this.app.vault.getAbstractFileByPath(targetPath);
+        if (!targetFile) continue;
+        // fileToLinktext returns the shortest correct form for the user's link settings.
+        const linktext = this.app.metadataCache.fileToLinktext(targetFile, tfile.path, false);
+        line = label ? `${label}: [[${linktext}]]` : `[[${linktext}]]`;
+      } else if (pinnedSnippet) {
+        // The target is a pinned card (still on the canvas, not a note), so it is quoted
+        // instead of linked.
+        line = label ? `${label}: «${pinnedSnippet}»` : `«${pinnedSnippet}»`;
+      } else {
+        continue;
+      }
       if (seen.has(line)) continue;
       seen.add(line);
       lines.push(line);

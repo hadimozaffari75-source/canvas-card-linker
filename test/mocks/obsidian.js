@@ -42,6 +42,8 @@ class Setting {
   addDropdown(cb) { cb({ addOption() { return this; }, setValue() { return this; }, onChange() { return this; } }); return this; }
 }
 
+// Exported as a real class (not just a marker) so test helpers can build fake
+// vault files that pass main.js's `instanceof TFile` checks.
 class TFile {}
 
 class Notice {

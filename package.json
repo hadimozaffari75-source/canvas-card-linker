@@ -1,0 +1,12 @@
+{
+  "name": "canvas-card-linker",
+  "version": "1.2.0",
+  "description": "Obsidian plugin: converts Canvas text cards into notes and mirrors labeled arrow connections as wikilinks.",
+  "private": true,
+  "scripts": {
+    "test": "node --require ./test/setup.js --test"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

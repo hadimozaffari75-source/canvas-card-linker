@@ -477,11 +477,13 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     let nodeMapChanged = false;
 
     if (!opts.skipCardConvert) {
+      const titleMap = this.settings.syncTitleWithFirstLine ? this.getNodeTitleMapForCanvas(path) : null;
+
       for (const node of data.nodes) {
         // A card whose first line starts with "." stays a card — it is never turned into a
         // note. See isPinnedText().
         if (node.type === 'text' && typeof node.text === 'string' && !this.isPinnedText(node.text)) {
-          const result = await this.resolveTextNode(node, file, nodeMap, usedNames);
+          const result = await this.resolveTextNode(node, file, nodeMap, usedNames, titleMap);
           if (result.changed) changed = true;
           if (result.mapChanged) nodeMapChanged = true;
         }
@@ -495,8 +497,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         }
       }
 
-      if (this.settings.syncTitleWithFirstLine) {
-        const titleMap = this.getNodeTitleMapForCanvas(path);
+      if (titleMap) {
         for (const node of data.nodes) {
           if (node.type === 'file' && node.file) {
             const renamed = await this.maybeRenameToMatchFirstLine(node, usedNames, titleMap);
@@ -680,7 +681,12 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
   // Creates a note for a card, or — if this card was converted before — syncs the existing note
   // instead. This is what prevents duplicate notes when the live canvas view rewrites the card.
-  async resolveTextNode(node, canvasFile, nodeMap, usedNames) {
+  //
+  // `titleMap` (nullable) records, for a freshly created note, the content-derived title used
+  // at creation time — including a fallback name if the card had no usable text yet. Without
+  // this, maybeRenameToMatchFirstLine's "don't fight a manual rename" safeguard would treat
+  // that fallback name as a deliberate user choice and never correct it once real text arrives.
+  async resolveTextNode(node, canvasFile, nodeMap, usedNames, titleMap) {
     const text = node.text;
     const existingPath = nodeMap[node.id];
 
@@ -721,6 +727,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     }
 
     nodeMap[node.id] = filePath;
+    if (titleMap) titleMap[node.id] = title;
     delete node.text;
     node.type = 'file';
     node.file = filePath;

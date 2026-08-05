@@ -483,6 +483,14 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
         // A card whose first line starts with "." stays a card — it is never turned into a
         // note. See isPinnedText().
         if (node.type === 'text' && typeof node.text === 'string' && !this.isPinnedText(node.text)) {
+          // A brand-new card with nothing typed into it yet: wait rather than converting it now
+          // with a placeholder name. This matters most with automatic (debounced) processing,
+          // which can otherwise catch a card before even its first character — e.g. a pinning
+          // "." — has been typed, turning it into a real note before the pin marker ever had a
+          // chance to apply. A card already tracked in nodeMap (previously converted) is left
+          // alone here; that resync path is handled inside resolveTextNode.
+          if (!nodeMap[node.id] && node.text.trim() === '') continue;
+
           const result = await this.resolveTextNode(node, file, nodeMap, usedNames, titleMap);
           if (result.changed) changed = true;
           if (result.mapChanged) nodeMapChanged = true;

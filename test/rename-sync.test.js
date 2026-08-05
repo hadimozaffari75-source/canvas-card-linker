@@ -93,4 +93,41 @@ describe('maybeRenameToMatchFirstLine', () => {
     assert.equal(renamed, false);
     assert.equal(node.file, 'Idea one.md');
   });
+
+  test('a note stuck with the fallback name heals itself even with no recorded baseline', async () => {
+    // Simulates a note converted before title tracking existed (e.g. under an older plugin
+    // version): it kept its "Untitled card …" placeholder name even though real content was
+    // written into it later, and titleMap has never seen this node id before.
+    const plugin0 = createPlugin({}, createFakeApp({}).app);
+    const fallbackName = plugin0.fallbackCardTitle('abcdef123456');
+
+    const { app } = createFakeApp({ [`${fallbackName}.md`]: 'ایده جالب\nبدنه' });
+    const plugin = createPlugin({}, app);
+    const titleMap = {};
+    const node = { id: 'abcdef123456', file: `${fallbackName}.md` };
+    const usedNames = new Set([`${fallbackName.toLowerCase()}.md`]);
+
+    const renamed = await plugin.maybeRenameToMatchFirstLine(node, usedNames, titleMap);
+
+    assert.equal(renamed, true);
+    assert.equal(node.file, 'ایده جالب.md');
+    assert.equal(titleMap['abcdef123456'], 'ایده جالب');
+  });
+
+});
+
+describe('isFallbackTitle', () => {
+  const plugin = createPlugin();
+
+  test('matches our own placeholder pattern', () => {
+    assert.equal(plugin.isFallbackTitle(plugin.fallbackCardTitle('abcdef123456')), true);
+  });
+
+  test('does not match an ordinary title', () => {
+    assert.equal(plugin.isFallbackTitle('Idea one'), false);
+  });
+
+  test('does not match a title that merely contains the phrase elsewhere', () => {
+    assert.equal(plugin.isFallbackTitle('My Untitled card game notes'), false);
+  });
 });

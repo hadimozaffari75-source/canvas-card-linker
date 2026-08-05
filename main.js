@@ -679,6 +679,19 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
     return lines.join('\n');
   }
 
+  // The name given to a card that has no usable text yet (e.g. it was processed the instant it
+  // was created, before anything was typed into it).
+  fallbackCardTitle(nodeId) {
+    return `${t('untitledCard')} ${String(nodeId).slice(0, 6)}`;
+  }
+
+  // True if `basename` looks like one of our own fallbackCardTitle() names. No real user would
+  // deliberately choose this exact pattern, so seeing it lets maybeRenameToMatchFirstLine tell
+  // "this was never a deliberate rename" apart from "the user renamed this file on purpose".
+  isFallbackTitle(basename) {
+    return typeof basename === 'string' && basename.startsWith(`${t('untitledCard')} `);
+  }
+
   // Creates a note for a card, or — if this card was converted before — syncs the existing note
   // instead. This is what prevents duplicate notes when the live canvas view rewrites the card.
   //
@@ -714,7 +727,7 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
       // The note was deleted outside the plugin; create a fresh one below.
     }
 
-    const title = this.titleFromContent(text) || `${t('untitledCard')} ${String(node.id).slice(0, 6)}`;
+    const title = this.titleFromContent(text) || this.fallbackCardTitle(node.id);
     const folder = this.getTargetFolder(canvasFile);
     const filePath = this.buildUniquePath(folder, title, usedNames);
 
@@ -757,16 +770,22 @@ module.exports = class CanvasCardLinkerPlugin extends Plugin {
 
     const lastKnownTitle = titleMap[node.id];
 
-    // First time we see this node: record the baseline without renaming. The current file name
-    // may already be a deliberate manual choice (or a fresh creation that already matches).
     if (lastKnownTitle === undefined) {
-      titleMap[node.id] = desiredTitle;
+      // First time we see this node (e.g. it was converted under an older plugin version,
+      // before title tracking existed). A name that still looks like our own "no text yet"
+      // placeholder was never a deliberate choice, so it's safe to replace now that real
+      // content exists — this is what lets a note stuck as "Untitled card …" heal itself.
+      // Anything else might be a genuine manual rename, so just record the baseline and leave
+      // the file alone this first time.
+      if (!this.isFallbackTitle(tfile.basename)) {
+        titleMap[node.id] = desiredTitle;
+        return false;
+      }
+    } else if (lastKnownTitle === desiredTitle) {
+      // The first line hasn't changed since last time — leave the file name as it is, even if
+      // it no longer matches. A mismatch here means the user renamed the file on purpose.
       return false;
     }
-
-    // The first line hasn't changed since last time — leave the file name as it is, even if it
-    // no longer matches. A mismatch here means the user renamed the file on purpose.
-    if (lastKnownTitle === desiredTitle) return false;
 
     const folder = tfile.parent ? tfile.parent.path : '';
     const tempUsed = new Set(usedNames);
